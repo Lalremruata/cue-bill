@@ -15,6 +15,7 @@ import '../../services/drive_backup.dart';
 import '../../services/drive_sync.dart';
 import '../files.dart';
 import '../receipt_view.dart';
+import '../shell.dart';
 import '../theme.dart';
 import '../widgets.dart';
 
@@ -348,6 +349,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() => _fill(store.settings));
       toast(context, 'Added $n sample invoices.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Reset data: pick what to wipe and type RESET, then a backup is saved (and sent to Google
+  /// Drive if connected) before anything is deleted. No backup saved, nothing deleted.
+  Future<void> _reset() async {
+    final store = context.read<AppStore>();
+    if (store.hasOpenOrders) {
+      toast(context, 'Bill or clear the open tables and takeaway orders first.', error: true);
+      return;
+    }
+    final scope = await showDialog<ResetScope>(context: context, builder: (_) => const ResetDataDialog());
+    if (scope == null || !mounted) return;
+    if (scope == ResetScope.sales && _dirty) await _save();
+    if (!mounted) return;
+    setState(() => _busy = true);
+    try {
+      final bytes = await store.backupBytes();
+      if (!mounted) return;
+      final saved = await Files.save(
+        context,
+        bytes: bytes,
+        fileName: 'cuebill-before-reset-${Fmt.isoDate(DateTime.now())}.sqlite',
+        extension: 'sqlite',
+        done: 'Backup saved.',
+      );
+      if (!mounted) return;
+      if (!saved) {
+        toast(context, 'Nothing was reset: the backup was not saved.', error: true);
+        return;
+      }
+      final drive = context.read<DriveSync>();
+      var driveNote = '';
+      if (drive.connected) {
+        try {
+          await drive.backupNow();
+          driveNote = ' A copy is on Google Drive too.';
+        } catch (_) {
+          driveNote = ' The Google Drive copy failed, but the backup file was saved.';
+        }
+      }
+      await store.resetData(scope);
+      if (!mounted) return;
+      context.read<Nav>()
+        ..selectTable(null)
+        ..selectTakeaway(null);
+      setState(() => _fill(store.settings));
+      toast(
+        context,
+        '${scope == ResetScope.sales ? 'Sales history cleared.' : 'All data reset.'} '
+        'To undo, tap Restore and choose the backup.$driveNote',
+      );
+    } on CueBillException catch (e) {
+      if (mounted) toast(context, e.message, error: true);
+    } catch (e) {
+      if (mounted) toast(context, 'Could not reset: $e', error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -962,6 +1021,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               OutlinedButton(onPressed: _busy ? null : _restore, child: const Text('Restore')),
               OutlinedButton(onPressed: _busy ? null : _sample, child: const Text('Load sample sales')),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _reset,
+                style: OutlinedButton.styleFrom(foregroundColor: cb.red),
+                icon: const Icon(Icons.restart_alt, size: 18),
+                label: const Text('Reset data'),
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -972,6 +1037,130 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Asks what to wipe and for RESET typed in, then returns the choice (null if cancelled).
+class ResetDataDialog extends StatefulWidget {
+  const ResetDataDialog({super.key});
+
+  @override
+  State<ResetDataDialog> createState() => _ResetDataDialogState();
+}
+
+class _ResetDataDialogState extends State<ResetDataDialog> {
+  final _typed = TextEditingController();
+  ResetScope _scope = ResetScope.sales;
+
+  @override
+  void dispose() {
+    _typed.dispose();
+    super.dispose();
+  }
+
+  Widget _option(ResetScope scope, String title, String detail) {
+    final cb = context.cb;
+    final on = _scope == scope;
+    return Semantics(
+      selected: on,
+      button: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => setState(() => _scope = scope),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: on ? cb.red : cb.line, width: on ? 2 : 1),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                on ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+                size: 20,
+                color: on ? cb.red : cb.muted,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(color: cb.ink, fontWeight: FontWeight.w600, fontSize: 14.5),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(detail, style: CbText.muted(context, 13).copyWith(height: 1.4)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = context.watch<AppStore>();
+    final cb = context.cb;
+    final bills = store.invoiceCount;
+    final ready = _typed.text.trim().toUpperCase() == 'RESET';
+    return AlertDialog(
+      title: Text('Reset data?', style: CbText.cardTitle(context)),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _option(
+                ResetScope.sales,
+                'Clear sales history',
+                'Deletes all ${Fmt.count(bills)} ${bills == 1 ? 'bill' : 'bills'}, past games and takeaway orders, '
+                    'and bookings already done with. Keeps the menu, tables, regular customers, settings and '
+                    'bookings still to come. Invoice numbers carry on from ${store.settings.invoiceNumber()}.',
+              ),
+              const SizedBox(height: 10),
+              _option(
+                ResetScope.everything,
+                'Start over',
+                'Deletes everything: bills, bookings, menu, tables, regular customers and business details. '
+                    'The app goes back to how it was when first installed, and invoice numbers start again from 1.',
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'A backup is saved first: you will be asked where to keep it. To undo, tap Restore and choose it.',
+                style: CbText.muted(context, 13).copyWith(height: 1.4),
+              ),
+              const SizedBox(height: 14),
+              FieldLabel(
+                'Type RESET to confirm',
+                child: TextField(
+                  controller: _typed,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(hintText: 'RESET'),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
+        FilledButton.icon(
+          style: FilledButton.styleFrom(backgroundColor: cb.red),
+          onPressed: ready ? () => Navigator.of(context).pop(_scope) : null,
+          icon: const Icon(Icons.restart_alt, size: 18),
+          label: const Text('Back up and reset'),
+        ),
+      ],
     );
   }
 }

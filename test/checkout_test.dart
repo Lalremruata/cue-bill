@@ -450,4 +450,87 @@ void main() {
     expect(s.poolRateFor(t, DateTime(2026, 1, 1, 16)), 250);
     expect(s.poolRateFor(RestaurantTable(name: 'Q', type: 'pool'), DateTime(2026, 1, 1, 18)), 200);
   });
+
+  test('clearing sales history keeps the menu, tables, regulars, bookings to come and invoice numbering', () async {
+    final regular = await store.saveCustomer(Customer(name: 'Lalpeka', phone: '98765 43210', discountPercent: 10));
+    await store.updateSettings((s) => s.name = 'Cue Club');
+    const cash = CheckoutOptions(paymentMethod: 'cash');
+    final dining = store.activeTables[2];
+    await store.addItem(dining, store.menu.first, 2);
+    expect((await store.completeSale(dining, cash)).number, 'INV-00001');
+    final takeaway = await store.newTakeaway(name: 'Ravi');
+    await store.addItem(takeaway, store.menu[3]);
+    await store.completeSale(takeaway, cash);
+
+    final pool = store.activeTables.firstWhere((t) => t.isPool);
+    final tomorrow = DateTime.now().add(const Duration(days: 1));
+    await store.saveBooking(Booking(tableId: pool.id!, customerName: 'Mama', startAt: tomorrow, minutes: 60));
+    final dropped = await store.saveBooking(
+      Booking(tableId: pool.id!, customerName: 'Zova', startAt: tomorrow.add(const Duration(hours: 3)), minutes: 60),
+    );
+    await store.cancelBooking(dropped);
+
+    // Not while anything is open.
+    await store.addItem(store.activeTables[3], store.menu.first);
+    expect(store.hasOpenOrders, isTrue);
+    await expectLater(store.resetData(ResetScope.sales), throwsA(isA<CueBillException>()));
+    expect(store.invoiceCount, 2);
+    await store.clearTable(store.activeTables[3]);
+
+    await store.resetData(ResetScope.sales);
+    await store.reload();
+    expect(store.invoiceCount, 0);
+    expect(await store.recentInvoices(), isEmpty);
+    expect(await store.customerInvoices(regular), isEmpty);
+    expect(store.menu.length, 16);
+    expect([for (final c in store.customers) c.name], ['Lalpeka']);
+    expect(store.settings.name, 'Cue Club');
+    expect([for (final b in store.bookings) b.customerName], ['Mama']);
+    expect(await store.bookingsOn(tomorrow), hasLength(1), reason: 'the cancelled booking is gone');
+    expect(store.activeTables.map((t) => t.name), contains(dining.name));
+
+    // Numbering carries on, so no two bills share a number.
+    await store.addItem(dining, store.menu.first);
+    expect((await store.completeSale(dining, cash)).number, 'INV-00003');
+  });
+
+  test('starting over puts back the first-run data but keeps the Google Drive backup settings', () async {
+    await store.saveCustomer(Customer(name: 'Lalpeka'));
+    await store.saveTable(RestaurantTable(name: 'Pool Table 2', type: 'pool', sort: 1));
+    await store.updateSettings((s) {
+      s.name = 'Cue Club';
+      s.nextInvoiceNumber = 500;
+      s.driveAutoBackup = false;
+      s.driveFolderId = 'folder-1';
+    });
+    final pool = store.activeTables.firstWhere((t) => t.isPool);
+    await store.saveBooking(
+      Booking(
+        tableId: pool.id!,
+        customerName: 'Mama',
+        startAt: DateTime.now().add(const Duration(days: 1)),
+        minutes: 60,
+      ),
+    );
+    const cash = CheckoutOptions(paymentMethod: 'cash');
+    await store.addItem(store.activeTables[2], store.menu.first);
+    expect((await store.completeSale(store.activeTables[2], cash)).number, 'INV-00500');
+
+    await store.resetData(ResetScope.everything);
+    for (var pass = 0; pass < 2; pass++) {
+      expect(store.invoiceCount, 0);
+      expect(store.customers, isEmpty);
+      expect(store.bookings, isEmpty);
+      expect(store.menu.length, 16);
+      expect(store.activeTables.first.name, 'Pool Table');
+      expect(store.activeTables.where((t) => t.isPool).length, 1);
+      expect(store.settings.name, 'Your Restaurant Name');
+      expect(store.settings.nextInvoiceNumber, 1);
+      expect(store.settings.driveAutoBackup, isFalse);
+      expect(store.settings.driveFolderId, 'folder-1');
+      await store.reload(); // and the same after a restart
+    }
+    await store.addItem(store.activeTables[2], store.menu.first);
+    expect((await store.completeSale(store.activeTables[2], cash)).number, 'INV-00001');
+  });
 }

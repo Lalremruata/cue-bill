@@ -16,6 +16,9 @@ import 'models.dart';
 /// Something a booking would clash with: another booking, or the game in play.
 typedef BookingConflict = ({String name, DateTime from, DateTime to, bool playing});
 
+/// What [AppStore.resetData] wipes: the sales history only, or everything.
+enum ResetScope { sales, everything }
+
 class CueBillException implements Exception {
   CueBillException(this.message);
   final String message;
@@ -169,6 +172,9 @@ class AppStore extends ChangeNotifier {
   int get poolTableCount => tables.where((t) => t.isPool && t.isActive).length;
 
   TableSession? sessionFor(RestaurantTable table) => _sessions[table.id];
+
+  /// Any table, pool game or takeaway order still open (not billed or cleared).
+  bool get hasOpenOrders => _sessions.isNotEmpty;
 
   BillCalc? calcFor(RestaurantTable table, {double discountPercent = 0, DateTime? now}) {
     final s = sessionFor(table);
@@ -1089,6 +1095,56 @@ class AppStore extends ChangeNotifier {
       if (await f.exists()) await f.delete();
     }
     _db = await AppDatabase.open(dbPath, _factory);
+    await reload();
+  }
+
+  /// Wipes data so the till can start fresh. Refused while any table, game or takeaway order is
+  /// open. Back up first: this cannot be undone except by restoring a backup.
+  ///
+  /// [ResetScope.sales] deletes invoices, games and orders, and bookings that are done with
+  /// (started, cancelled, no-show). It keeps the menu, tables, regular customers, settings,
+  /// bookings still to come, and the invoice numbering, so no two bills share a number.
+  ///
+  /// [ResetScope.everything] puts the app back as on first install: sample menu and tables,
+  /// default settings, invoices from 1. Only the Google Drive backup settings are kept.
+  Future<void> resetData(ResetScope scope) async {
+    if (hasOpenOrders) {
+      throw CueBillException('Bill or clear the open tables and takeaway orders first.');
+    }
+    final keep = settings;
+    await _db.transaction((txn) async {
+      // Children first: the foreign keys are on.
+      for (final t in ['invoice_items', 'invoices', 'session_events', 'session_items']) {
+        await txn.delete(t);
+      }
+      if (scope == ResetScope.sales) {
+        await txn.delete('bookings', where: "status != 'booked'");
+        await txn.delete('table_sessions');
+        await txn.delete('restaurant_tables', where: "type = 'takeaway'");
+        return;
+      }
+      for (final t in [
+        'bookings',
+        'table_sessions',
+        'restaurant_tables',
+        'customers',
+        'menu_items',
+        'categories',
+        'settings',
+      ]) {
+        await txn.delete(t);
+      }
+      await txn.delete('sqlite_sequence'); // ids from 1 again
+      await AppDatabase.seed(txn);
+      final s = await txn.query('settings', where: 'id = 1');
+      final fresh = BusinessSettings.fromJson((jsonDecode(s.first['data'] as String) as Map).cast<String, Object?>())
+        ..lastBackupAt = keep.lastBackupAt
+        ..driveAutoBackup = keep.driveAutoBackup
+        ..driveLastBackupAt = keep.driveLastBackupAt
+        ..driveFolderId = keep.driveFolderId;
+      await txn.update('settings', {'data': jsonEncode(fresh.toJson())}, where: 'id = 1');
+    });
+    bookingRevision++;
     await reload();
   }
 

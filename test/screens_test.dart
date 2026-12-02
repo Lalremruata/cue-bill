@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cue_bill/data/models.dart';
 import 'package:cue_bill/data/store.dart';
 import 'package:cue_bill/main.dart';
+import 'package:cue_bill/services/checkout.dart';
 import 'package:cue_bill/ui/alert_sounds.dart';
 import 'package:cue_bill/ui/shell.dart';
 import 'package:cue_bill/ui/widgets.dart';
@@ -461,6 +462,79 @@ void main() {
       expect(nav.checkoutTableId, isNull);
       expect(find.text('No takeaway orders open. Tap New takeaway to start one.'), findsOneWidget);
       expect(tester.takeException(), isNull, reason: 'after checkout');
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(() async {
+        await store.close();
+        await dir.delete(recursive: true);
+      });
+    });
+
+    testWidgets('reset data at ${size.width.toInt()} px: refused while open, typed RESET, never without a backup', (
+      tester,
+    ) async {
+      await tester.runAsync(() async {
+        dir = await Directory.systemTemp.createTemp('cuebill_reset');
+        store = await AppStore.open(dbPath: '${dir.path}/r.sqlite', factory: databaseFactoryFfi, filesDir: dir.path);
+        await store.addItem(store.activeTables[2], store.menu.first, 2);
+        await store.completeSale(store.activeTables[2], const CheckoutOptions(paymentMethod: 'cash'));
+        await store.addItem(store.activeTables[3], store.menu.first);
+      });
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(CueBillApp(store: store));
+      await settle(tester);
+      tester.element(find.byType(AppShell)).read<Nav>().go(Section.settings);
+      await settle(tester);
+      final reset = find.text('Reset data');
+      await tester.ensureVisible(reset);
+      await settle(tester);
+
+      // A table is open: refused, no dialog.
+      await tester.tap(reset);
+      await settle(tester);
+      expect(find.text('Bill or clear the open tables and takeaway orders first.'), findsOneWidget);
+      expect(find.text('Reset data?'), findsNothing);
+      await tester.runAsync(() => store.clearTable(store.activeTables[3]));
+      await settle(tester);
+
+      final go = find.ancestor(
+        of: find.text('Back up and reset'),
+        matching: find.byWidgetPredicate((w) => w is FilledButton),
+      );
+      await tester.tap(reset);
+      await settle(tester);
+      expect(find.text('Reset data?'), findsOneWidget);
+      expect(find.textContaining('Deletes all 1 bill,'), findsOneWidget);
+      expect(find.textContaining('Invoice numbers carry on from INV-00002'), findsOneWidget);
+      expect(tester.widget<FilledButton>(go).onPressed, isNull, reason: 'RESET not typed');
+      expect(tester.takeException(), isNull, reason: 'reset dialog');
+      await tester.tap(find.text('Cancel'));
+      await settle(tester);
+      expect(store.invoiceCount, 1);
+
+      // Confirmed, but the backup cannot be saved here: nothing is deleted.
+      await tester.tap(reset);
+      await settle(tester);
+      await tester.tap(find.text('Start over'));
+      await tester.enterText(find.widgetWithText(TextField, 'RESET'), 'reset');
+      await settle(tester);
+      expect(tester.widget<FilledButton>(go).onPressed, isNotNull);
+      await tester.tap(go);
+      await settle(tester);
+      await settle(tester);
+      expect(find.text('Reset data?'), findsNothing);
+      await tester.pump(const Duration(seconds: 1));
+      await settle(tester);
+      expect(find.textContaining('Could not save the file'), findsOneWidget, reason: 'no file picker in tests');
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(find.text('Nothing was reset: the backup was not saved.'), findsOneWidget);
+      expect(store.invoiceCount, 1);
+      expect(store.menu.length, 16);
+      expect(tester.takeException(), isNull, reason: 'after reset attempt');
 
       await tester.pumpWidget(const SizedBox());
       await tester.runAsync(() async {
